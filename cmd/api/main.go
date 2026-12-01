@@ -270,6 +270,42 @@ func main() {
 		protect := func(p auth.Permission, h http.HandlerFunc) http.Handler {
 			return authStore.Middleware(auth.RequirePermission(p, withScope(h)))
 		}
+
+		// resolveScope is like withScope but opens NO transaction: it resolves the caller's tenant
+		// scope and stashes it in ctx (ScopeInfo + the cache scope key), leaving the handler to do its
+		// own scoping. For read-only handlers that fan their queries out into their own parallel scoped
+		// transactions (the dashboard) - holding an outer transaction while they do would pin a
+		// connection and risk starving the pool against the ones they open.
+		resolveScope := func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				u, ok := auth.UserFrom(r.Context())
+				if !ok {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				tenantIDs, err := st.ResolveUserScope(r.Context(), u.ID, r.Header.Get("X-Workspace-ID"))
+				if err != nil {
+					log.Printf("api: scope resolution failed for user %s: %v", u.ID, err)
+					http.Error(w, "the database is not reachable right now", http.StatusServiceUnavailable)
+					return
+				}
+				super := u.Can(auth.PermManageTenants)
+				scopeKey := "super"
+				if !super {
+					sorted := append([]string(nil), tenantIDs...)
+					sort.Strings(sorted)
+					scopeKey = strings.Join(sorted, ",")
+				}
+				ctx := store.WithScopeInfo(r.Context(), tenantIDs, super)
+				ctx = withScopeKey(ctx, scopeKey)
+				next.ServeHTTP(w, r.WithContext(ctx))
+			})
+		}
+		// protectRead is protect for read-only handlers that do their own parallel scoping via
+		// resolveScope (no outer transaction held).
+		protectRead := func(p auth.Permission, h http.HandlerFunc) http.Handler {
+			return authStore.Middleware(auth.RequirePermission(p, resolveScope(h)))
+		}
 		// sys wraps a non-session system endpoint (token-authed integration feeds, the ML bridge and
 		// subscription pull) in a super-admin scope so its store reads/writes bypass RLS. These feeds
 		// legitimately span all tenants today; per-credential tenant scoping is future work. Without
@@ -512,7 +548,7 @@ func main() {
 		mux.Handle("POST /api/config/import", protect(auth.PermManageSettings, configImportHandler(st)))
 
 		// Customizable dashboard: aggregated series + per-user widget layout.
-		mux.Handle("GET /api/dashboard", protect(auth.PermViewDashboard, dashboardDataHandler(st, dashCache)))
+		mux.Handle("GET /api/dashboard", protectRead(auth.PermViewDashboard, dashboardDataHandler(st, dashCache)))
 		mux.Handle("GET /api/dashboard/attacks/geo", protect(auth.PermViewDashboard, attackGeoHandler(st, respStore)))
 		mux.Handle("GET /api/dashboard/timeline-by-tenant", protect(auth.PermManageTenants, dashboardTenantTimelineHandler(st)))
 		mux.Handle("GET /api/dashboard/layout", protect(auth.PermViewDashboard, getLayoutHandler(st)))

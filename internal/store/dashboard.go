@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -55,9 +56,108 @@ type DashboardData struct {
 	SrcDstFlow []SrcDstFlow `json:"src_dst_flow,omitempty"`
 }
 
-// Dashboard assembles all dashboard series for the window [since, until]. `bucketOverride`
-// forces the timeline bucket width (e.g. "1 minute", "5 minutes", "1 hour"); "" = auto based
-// on the window span.
+// ScopeInfo carries a request's resolved tenant scope so a read-only assembly can fan its
+// independent queries out into their own scoped transactions. One pgx transaction cannot run
+// queries concurrently, so parallel reads each need their own; RLS still applies to every one.
+// Stashed in the context by the API's scope-resolution middleware.
+type ScopeInfo struct {
+	TenantIDs  []string
+	Superadmin bool
+}
+
+type scopeInfoKey struct{}
+
+// WithScopeInfo stashes the resolved scope in ctx. The caller must NOT also hold an open scoped
+// transaction on the same request (runScopedParallel opens its own): a held outer connection plus
+// the parallel ones could starve the pool and deadlock on acquire.
+func WithScopeInfo(ctx context.Context, tenantIDs []string, superadmin bool) context.Context {
+	return context.WithValue(ctx, scopeInfoKey{}, ScopeInfo{TenantIDs: tenantIDs, Superadmin: superadmin})
+}
+
+// ScopeInfoFrom returns the scope stashed by WithScopeInfo, if any.
+func ScopeInfoFrom(ctx context.Context) (ScopeInfo, bool) {
+	si, ok := ctx.Value(scopeInfoKey{}).(ScopeInfo)
+	return si, ok
+}
+
+// runScopedParallel runs each job concurrently, each inside its OWN tenant-scoped transaction, with
+// at most maxConc in flight. Returns the first error; it waits for every job either way, so the
+// result struct the jobs wrote is safe to read once this returns. The caller must not already hold a
+// scoped transaction (see WithScopeInfo). maxConc bounds how many pool connections one assembly can
+// hold at once (the API pool is DB_MAX_CONNS, default 30).
+func (s *Store) runScopedParallel(ctx context.Context, info ScopeInfo, maxConc int, jobs []func(context.Context) error) error {
+	if maxConc < 1 {
+		maxConc = 1
+	}
+	sem := make(chan struct{}, maxConc)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	fail := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
+	for _, job := range jobs {
+		job := job
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				fail(ctx.Err())
+				return
+			}
+			defer func() { <-sem }()
+			if err := s.WithTenantScope(ctx, info.TenantIDs, info.Superadmin, func(sctx context.Context) error {
+				return job(sctx)
+			}); err != nil {
+				fail(err)
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
+}
+
+// dashboardSeriesQueries is the set of top-N series the dashboard shows, keyed by series name.
+// Shared by the sequential and parallel assembly paths so the SQL lives in one place.
+func dashboardSeriesQueries() map[string]string {
+	return map[string]string{
+		"source_ips": `SELECT host(source_ip), count(*) FROM events
+			WHERE time >= $1 AND time <= $2 AND source_ip IS NOT NULL AND dw_label IS NOT NULL
+			GROUP BY source_ip ORDER BY count(*) DESC LIMIT 10`,
+		"rules": `SELECT COALESCE(rule_name, rule_id), count(*) FROM events
+			WHERE time >= $1 AND time <= $2 AND dw_label IS NOT NULL AND rule_id IS NOT NULL
+			GROUP BY COALESCE(rule_name, rule_id) ORDER BY count(*) DESC LIMIT 10`,
+		"techniques": `SELECT trim(COALESCE(threat_technique_id,'')||' '||COALESCE(threat_tactic_name,'')), count(*) FROM events
+			WHERE time >= $1 AND time <= $2 AND threat_technique_id IS NOT NULL
+			GROUP BY threat_technique_id, threat_tactic_name ORDER BY count(*) DESC LIMIT 10`,
+		"countries": `SELECT source_geo_country_iso, count(*) FROM events
+			WHERE time >= $1 AND time <= $2 AND source_geo_country_iso IS NOT NULL
+			GROUP BY source_geo_country_iso ORDER BY count(*) DESC LIMIT 20`,
+		"verdicts": `SELECT dw_llm_verdict, count(*) FROM events
+			WHERE time >= $1 AND time <= $2 AND dw_llm_verdict IS NOT NULL
+			GROUP BY dw_llm_verdict ORDER BY count(*) DESC`,
+		"destination_ports": `SELECT destination_port::text, count(*) FROM events
+			WHERE time >= $1 AND time <= $2 AND destination_port IS NOT NULL
+			GROUP BY destination_port ORDER BY count(*) DESC LIMIT 10`,
+		"destination_ips": `SELECT COALESCE(host(destination_ip), agent_id, '(unknown)'), count(*) FROM events
+			WHERE time >= $1 AND time <= $2 AND (destination_ip IS NOT NULL OR agent_id IS NOT NULL)
+			GROUP BY 1 ORDER BY count(*) DESC LIMIT 10`,
+	}
+}
+
+// Dashboard assembles all dashboard series for the window [since, until]. `bucketOverride` forces
+// the timeline bucket width ("1 minute", "5 minutes", …); "" = auto based on the window span.
+//
+// When the request carries a resolved tenant scope (ScopeInfo in ctx, set by the API), the ~15
+// independent aggregations run in parallel, each in its own scoped transaction, so the wall-clock
+// latency collapses from their sum to about the slowest one - the 30-day view is the one that
+// needed it. Without scope info (worker, tests) it runs sequentially on the caller's connection.
 func (s *Store) Dashboard(ctx context.Context, since, until time.Time, bucketOverride string) (DashboardData, error) {
 	if until.IsZero() {
 		until = time.Now()
@@ -65,14 +165,20 @@ func (s *Store) Dashboard(ctx context.Context, since, until time.Time, bucketOve
 	if since.IsZero() || !since.Before(until) {
 		since = until.Add(-24 * time.Hour)
 	}
+	if info, ok := ScopeInfoFrom(ctx); ok {
+		return s.dashboardParallel(ctx, info, since, until, bucketOverride)
+	}
+	return s.dashboardSeq(ctx, since, until, bucketOverride)
+}
+
+// dashboardSeq assembles the dashboard one query at a time on the caller's connection. Used when
+// there is no resolved scope to fan out with (worker, tests).
+func (s *Store) dashboardSeq(ctx context.Context, since, until time.Time, bucketOverride string) (DashboardData, error) {
 	d := DashboardData{Series: map[string][]Count{}}
 
 	// Counters, all three windowed to [since, until] so a range change (1h → 6h → 24h) doesn't
 	// silently scan the whole events hypertable every time. The Timescale chunk-time index prunes
 	// off-window chunks, so a 1h refresh reads a couple of chunks instead of millions of rows.
-	// TotalEvents/TotalAlerts used to be all-time counters, v2.11.1 rescopes them to the range
-	// picker's window because that's what an operator toggling ranges actually cares about
-	// (and the old unbounded queries dominated the dashboard's tail latency).
 	for _, q := range []struct {
 		sql  string
 		dest *int64
@@ -98,29 +204,7 @@ func (s *Store) Dashboard(ctx context.Context, since, until time.Time, bucketOve
 	}
 	d.Series["severity"] = sev
 
-	for key, q := range map[string]string{
-		"source_ips": `SELECT host(source_ip), count(*) FROM events
-			WHERE time >= $1 AND time <= $2 AND source_ip IS NOT NULL AND dw_label IS NOT NULL
-			GROUP BY source_ip ORDER BY count(*) DESC LIMIT 10`,
-		"rules": `SELECT COALESCE(rule_name, rule_id), count(*) FROM events
-			WHERE time >= $1 AND time <= $2 AND dw_label IS NOT NULL AND rule_id IS NOT NULL
-			GROUP BY COALESCE(rule_name, rule_id) ORDER BY count(*) DESC LIMIT 10`,
-		"techniques": `SELECT trim(COALESCE(threat_technique_id,'')||' '||COALESCE(threat_tactic_name,'')), count(*) FROM events
-			WHERE time >= $1 AND time <= $2 AND threat_technique_id IS NOT NULL
-			GROUP BY threat_technique_id, threat_tactic_name ORDER BY count(*) DESC LIMIT 10`,
-		"countries": `SELECT source_geo_country_iso, count(*) FROM events
-			WHERE time >= $1 AND time <= $2 AND source_geo_country_iso IS NOT NULL
-			GROUP BY source_geo_country_iso ORDER BY count(*) DESC LIMIT 20`,
-		"verdicts": `SELECT dw_llm_verdict, count(*) FROM events
-			WHERE time >= $1 AND time <= $2 AND dw_llm_verdict IS NOT NULL
-			GROUP BY dw_llm_verdict ORDER BY count(*) DESC`,
-		"destination_ports": `SELECT destination_port::text, count(*) FROM events
-			WHERE time >= $1 AND time <= $2 AND destination_port IS NOT NULL
-			GROUP BY destination_port ORDER BY count(*) DESC LIMIT 10`,
-		"destination_ips": `SELECT COALESCE(host(destination_ip), agent_id, '(unknown)'), count(*) FROM events
-			WHERE time >= $1 AND time <= $2 AND (destination_ip IS NOT NULL OR agent_id IS NOT NULL)
-			GROUP BY 1 ORDER BY count(*) DESC LIMIT 10`,
-	} {
+	for key, q := range dashboardSeriesQueries() {
 		c, err := s.dashCounts(ctx, q, since, until)
 		if err != nil {
 			return d, err
@@ -131,15 +215,9 @@ func (s *Store) Dashboard(ctx context.Context, since, until time.Time, bucketOve
 	if d.Timeline, err = s.dashTimeline(ctx, since, until, bucketOverride); err != nil {
 		return d, err
 	}
-	// Traffic direction pie (v2.10.0): classifies every event in the window into
-	// Inbound / Outbound / Lateral / Unknown using RFC1918 + loopback as the "internal" set.
-	// Independent of the response engine's internal-nets whitelist to keep dashboard.go
-	// self-contained; a per-tenant custom whitelist is a v2.11 concern.
 	if dir, derr := s.dashDirectionCounts(ctx, since, until); derr == nil {
 		d.Series["direction"] = dir
 	}
-	// Composite-score leaderboard (already maintained by the worker's IP scorer). A failure
-	// here shouldn't blank the whole dashboard, so log-and-continue with an empty list.
 	if risky, rerr := s.TopIPScores(ctx, 10); rerr == nil {
 		d.RiskyIPs = risky
 	}
@@ -149,13 +227,118 @@ func (s *Store) Dashboard(ctx context.Context, since, until time.Time, bucketOve
 	if slow, serr := s.TopSlowScanners(ctx, 10); serr == nil {
 		d.SlowScanners = slow
 	}
-	// v2.13.0 graph widgets, best-effort, log-and-continue so a heavy CTE failing (e.g. on a
-	// pre-migration DB) never blanks the whole dashboard.
 	if cf, cerr := s.CommunicationFlow(ctx, since, until, 60); cerr == nil {
 		d.CommFlow = cf
 	}
 	if sd, serr := s.SourceDestinationFlow(ctx, since, until, 60); serr == nil {
 		d.SrcDstFlow = sd
+	}
+	return d, nil
+}
+
+// dashboardParallel assembles the dashboard with its independent aggregations running concurrently,
+// each in its own scoped transaction. Hard-fail queries (counters, severity, series, timeline)
+// propagate their error; the best-effort widgets (direction, score lists, graphs) log-and-skip
+// exactly as the sequential path does, so a heavy CTE failing never blanks the whole dashboard.
+func (s *Store) dashboardParallel(ctx context.Context, info ScopeInfo, since, until time.Time, bucketOverride string) (DashboardData, error) {
+	d := DashboardData{Series: map[string][]Count{}}
+	var mu sync.Mutex
+	setSeries := func(key string, c []Count) { mu.Lock(); d.Series[key] = c; mu.Unlock() }
+
+	jobs := []func(context.Context) error{
+		// Headline counters.
+		func(c context.Context) error {
+			var te, ta, a24 int64
+			if err := s.q(c).QueryRow(c, `SELECT count(*) FROM events WHERE time >= $1 AND time <= $2`, since, until).Scan(&te); err != nil {
+				return fmt.Errorf("store: dashboard counters: %w", err)
+			}
+			if err := s.q(c).QueryRow(c, `SELECT count(*) FROM events WHERE time >= $1 AND time <= $2 AND dw_label IS NOT NULL`, since, until).Scan(&ta); err != nil {
+				return fmt.Errorf("store: dashboard counters: %w", err)
+			}
+			if err := s.q(c).QueryRow(c, `SELECT count(*) FROM events WHERE dw_label IS NOT NULL AND time > now() - interval '24 hours'`).Scan(&a24); err != nil {
+				return fmt.Errorf("store: dashboard counters: %w", err)
+			}
+			mu.Lock()
+			d.TotalEvents, d.TotalAlerts, d.Alerts24h = te, ta, a24
+			mu.Unlock()
+			return nil
+		},
+		// Severity breakdown.
+		func(c context.Context) error {
+			sev, err := s.dashSeverity(c, since, until)
+			if err != nil {
+				return err
+			}
+			setSeries("severity", sev)
+			return nil
+		},
+		// The top-N series (run together within this one transaction).
+		func(c context.Context) error {
+			for key, q := range dashboardSeriesQueries() {
+				cnt, err := s.dashCounts(c, q, since, until)
+				if err != nil {
+					return err
+				}
+				setSeries(key, cnt)
+			}
+			return nil
+		},
+		// Timeline.
+		func(c context.Context) error {
+			tl, err := s.dashTimeline(c, since, until, bucketOverride)
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			d.Timeline = tl
+			mu.Unlock()
+			return nil
+		},
+		// Direction pie + composite-score leaderboards (best-effort).
+		func(c context.Context) error {
+			if dir, derr := s.dashDirectionCounts(c, since, until); derr == nil {
+				setSeries("direction", dir)
+			}
+			if risky, rerr := s.TopIPScores(c, 10); rerr == nil {
+				mu.Lock()
+				d.RiskyIPs = risky
+				mu.Unlock()
+			}
+			if susp, serr := s.TopSuspiciousIPs(c, 10); serr == nil {
+				mu.Lock()
+				d.SuspiciousIPs = susp
+				mu.Unlock()
+			}
+			if slow, serr := s.TopSlowScanners(c, 10); serr == nil {
+				mu.Lock()
+				d.SlowScanners = slow
+				mu.Unlock()
+			}
+			return nil
+		},
+		// Communication graph (heavy CTE, best-effort).
+		func(c context.Context) error {
+			if cf, cerr := s.CommunicationFlow(c, since, until, 60); cerr == nil {
+				mu.Lock()
+				d.CommFlow = cf
+				mu.Unlock()
+			}
+			return nil
+		},
+		// Source->Destination graph (heavy CTE, best-effort).
+		func(c context.Context) error {
+			if sd, serr := s.SourceDestinationFlow(c, since, until, 60); serr == nil {
+				mu.Lock()
+				d.SrcDstFlow = sd
+				mu.Unlock()
+			}
+			return nil
+		},
+	}
+	// maxConc 6: at most 6 of this assembly's queries hold a pool connection at once (pool is 30),
+	// so a few concurrent dashboard loads can't exhaust it. All jobs are independent reads.
+	if err := s.runScopedParallel(ctx, info, 6, jobs); err != nil {
+		return d, err
 	}
 	return d, nil
 }
